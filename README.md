@@ -10,6 +10,8 @@ Plugin de Obsidian para sincronizar una bóveda con Google Drive. Funciona en es
 - Aviso al cerrar con cambios sin sincronizar (escritorio).
 - Permiso mínimo de Google (`drive.file`): el plugin solo ve los archivos que él mismo crea.
 - Sin servidores intermedios: usas tu propio proyecto de Google Cloud.
+- Panel de progreso: archivos y carpetas en curso, velocidad de subida y de bajada, y tiempo restante.
+- Transferencias simultáneas adaptativas (ajuste «Parallel transfers»): suben solas si Drive lo permite y bajan si pide ir más despacio.
 
 ## Cómo funciona
 
@@ -57,6 +59,7 @@ O manualmente: copia `main.js`, `manifest.json` y `styles.css` de la última rel
 - Android suspende la app en segundo plano: la sincronización ocurre al abrir, al volver a la app y mientras está abierta.
 - Android no admite algunos caracteres en nombres de archivo (`: * ? " < > |`); esos archivos darán error en el móvil.
 - No uses otro método de sincronización sobre la misma bóveda a la vez.
+- El avance en vivo de los archivos grandes usa XMLHttpRequest; si el navegador lo bloquea, se usa el método normal, sin avance en vivo.
 
 ## Desarrollo
 
