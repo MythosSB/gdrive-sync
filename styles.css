@@ -26,3 +26,9 @@ If your plugin does not need CSS, delete this file.
 	opacity: 0.7;
 	word-break: break-all;
 }
+
+.gdrive-sync-progress-stats {
+	margin-top: 4px;
+	font-size: var(--font-ui-smaller);
+	white-space: pre-line;
+}

@@ -15,6 +15,7 @@ export interface GDriveSyncSettings {
 	confirmBeforeClose: boolean; // avisar al cerrar con cambios sin sincronizar
 	maxFileSizeMB: number; // archivos más grandes se omiten (0 = sin límite)
 	showProgress: boolean; // mostrar barra de progreso
+	parallelTransfers: number; // máximo de transferencias simultáneas
 }
 
 export const DEFAULT_SETTINGS: GDriveSyncSettings = {
@@ -31,6 +32,7 @@ export const DEFAULT_SETTINGS: GDriveSyncSettings = {
 	confirmBeforeClose: true,
 	maxFileSizeMB: 50,
 	showProgress: true,
+	parallelTransfers: 4,
 };
 
 export class GDriveSyncSettingTab extends PluginSettingTab {
@@ -222,6 +224,30 @@ export class GDriveSyncSettingTab extends PluginSettingTab {
 					this.plugin.settings.showProgress = value;
 					await this.plugin.saveSettings();
 				})
+			);
+
+		new Setting(containerEl)
+			.setName("Parallel transfers")
+			.setDesc(
+				"Máximo de archivos pequeños que se suben o bajan a la vez. Se reduce solo si " +
+					"Drive pide ir más despacio. Con archivos grandes se usan 2 a la vez, y en " +
+					"el móvil el tope es 3."
+			)
+			.addDropdown((dropdown) =>
+				dropdown
+					.addOptions({
+						"1": "1",
+						"2": "2",
+						"3": "3",
+						"4": "4 (default)",
+						"6": "6",
+						"8": "8",
+					})
+					.setValue(String(this.plugin.settings.parallelTransfers))
+					.onChange(async (value) => {
+						this.plugin.settings.parallelTransfers = Number(value);
+						await this.plugin.saveSettings();
+					})
 			);
 	}
 }

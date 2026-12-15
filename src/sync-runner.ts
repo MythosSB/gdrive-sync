@@ -45,7 +45,13 @@ export class SyncRunner {
 			getStatePath,
 			getMaxBytes
 		);
-		this.executor = new SyncExecutor(plugin.app, plugin.drive, getFolderName, getStatePath);
+		this.executor = new SyncExecutor(
+			plugin.app,
+			plugin.drive,
+			getFolderName,
+			getStatePath,
+			() => plugin.settings.parallelTransfers
+		);
 	}
 
 	get isBusy(): boolean {
@@ -128,6 +134,7 @@ export class SyncRunner {
 	): Promise<boolean> {
 		try {
 			const report = await this.executor.execute(plan, { allowMassDelete }, progress);
+			const transferSummary = progress?.summary() ?? "";
 			progress?.finish(); // cerramos la barra antes de mostrar el resumen
 			this.lastAutoError = "";
 			this.massDeleteWarned = false;
@@ -136,7 +143,7 @@ export class SyncRunner {
 					? `${report.errors.length} con error`
 					: `sincronizado ${clock(new Date())}`
 			);
-			this.showReport(report, trigger);
+			this.showReport(report, trigger, transferSummary);
 			if (trigger === "manual" && plan.skippedLarge.length > 0) {
 				new Notice(
 					`${plan.skippedLarge.length} archivo(s) omitidos por superar el tamaño máximo.`,
@@ -204,7 +211,7 @@ export class SyncRunner {
 		if (trigger === "auto") this.lastAutoError = message;
 	}
 
-	private showReport(report: SyncReport, trigger: SyncTrigger): void {
+	private showReport(report: SyncReport, trigger: SyncTrigger, transferSummary = ""): void {
 		const done =
 			report.uploaded +
 			report.downloaded +
@@ -229,6 +236,7 @@ export class SyncRunner {
 					(report.skipped > 0 ? ` · omitidos ${report.skipped}` : "")
 			);
 		}
+		if (transferSummary) lines.push(transferSummary);
 		if (report.errors.length > 0) {
 			lines.push(`⚠ ${report.errors.length} con error (detalle en la consola):`);
 			lines.push(...report.errors.slice(0, 3));

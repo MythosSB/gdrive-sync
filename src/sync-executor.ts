@@ -1,14 +1,20 @@
 import { App, Platform, TFile } from "obsidian";
 import { AuthExpiredError } from "./auth";
+import { AdaptiveLimit } from "./adaptive-limit";
 import type { DriveClient, DriveFile } from "./drive";
+import { foldersByDepth } from "./folders";
 import { md5Hex } from "./hash";
 import type { SyncAction } from "./planner";
+import { runPool } from "./pool";
 import type { SyncProgress } from "./progress";
 import type { PlanResult } from "./sync";
 import { saveState, SyncState } from "./sync-state";
 
 const MAX_DELETIONS = 10; // más borrados que esto piden confirmación
-const CONCURRENCY = Platform.isMobile ? 2 : 3; // transferencias a la vez
+const TRACK_MIN_BYTES = 1024 * 1024; // desde 1 MB se muestra el avance en vivo del archivo
+const LARGE_FILE_PARALLEL = 2; // con archivos grandes, un par a la vez llena la conexión
+const MOBILE_MAX_PARALLEL = 3; // tope en el móvil, que tiene menos memoria
+const FOLDER_PARALLEL = 4; // carpetas de Drive que se crean a la vez
 
 type ActionOf<T extends SyncAction["type"]> = Extract<SyncAction, { type: T }>;
 
@@ -36,6 +42,7 @@ interface RunContext {
 	rootId: string;
 	report: SyncReport;
 	progress?: SyncProgress;
+	completed: number; // acciones terminadas (para guardar el avance cada cierto tiempo)
 }
 
 // ---------- Utilidades ----------
@@ -72,6 +79,10 @@ function baseName(path: string): string {
 	return path.slice(path.lastIndexOf("/") + 1);
 }
 
+function sum(values: number[]): number {
+	return values.reduce((total, value) => total + value, 0);
+}
+
 function pad(n: number): string {
 	return String(n).padStart(2, "0");
 }
@@ -84,47 +95,22 @@ function stamp(date: Date): string {
 	);
 }
 
-// Ejecuta `worker` sobre cada elemento, con un máximo de `limit` a la vez.
-async function runPool<T>(
-	items: T[],
-	limit: number,
-	worker: (item: T) => Promise<void>
-): Promise<void> {
-	let next = 0;
-	let stopped = false;
-
-	const runner = async () => {
-		while (!stopped && next < items.length) {
-			const item = items[next++];
-			if (item === undefined) continue;
-			try {
-				await worker(item);
-			} catch (error) {
-				stopped = true; // un error grave (p. ej. sesión caducada) detiene a todos
-				throw error;
-			}
-		}
-	};
-
-	await Promise.all(
-		Array.from({ length: Math.min(limit, items.length) }, () => runner())
-	);
-}
-
 // ---------- Ejecutor ----------
 
 export class SyncExecutor {
 	private running = false;
+	private saving = false;
 
 	constructor(
 		private app: App,
 		private drive: DriveClient,
 		private getFolderName: () => string,
-		private getStatePath: () => string
+		private getStatePath: () => string,
+		private getParallel: () => number // ajuste "Parallel transfers"
 	) {}
 
 	async execute(
-				plan: PlanResult,
+		plan: PlanResult,
 		options: { allowMassDelete?: boolean } = {},
 		progress?: SyncProgress
 	): Promise<SyncReport> {
@@ -161,13 +147,7 @@ export class SyncExecutor {
 			const rootId =
 				plan.rootId ?? (await this.drive.ensureFolder(this.getFolderName()));
 			state.rootFolderId = rootId;
-			const ctx: RunContext = { plan, state, rootId, report, progress };
-
-			// Todo lo que no sea "solo anotar" cuenta como trabajo para la barra de progreso.
-			const workTotal = plan.actions.filter(
-				(a) => a.type !== "record" && a.type !== "forget"
-			).length;
-			progress?.phase("Sincronizando", workTotal);
+			const ctx: RunContext = { plan, state, rootId, report, progress, completed: 0 };
 
 			this.refreshStats(ctx);
 
@@ -175,36 +155,52 @@ export class SyncExecutor {
 				plan.actions.filter((a): a is ActionOf<T> => a.type === type);
 
 			// 1. Conflictos: se guardan ambas versiones
-			for (const action of only("conflict")) {
+			const conflicts = only("conflict");
+			if (conflicts.length > 0) progress?.phase("Resolviendo conflictos", conflicts.length);
+			for (const action of conflicts) {
 				await this.safely(ctx, action.path, () => this.doConflict(ctx, action));
 			}
 			await this.persist(state);
 
 			// 2. Descargas
 			const downloads = only("download");
+			if (downloads.length > 0) {
+				const bytes = sum(downloads.map((a) => plan.remote.get(a.path)?.size ?? 0));
+				progress?.phase("Descargando", downloads.length, bytes);
+			}
 			for (const dir of new Set(downloads.map((a) => parentDir(a.path)))) {
 				await this.ensureLocalFolder(dir);
 			}
-			await runPool(downloads, CONCURRENCY, (action) =>
+			const remoteSize = (path: string) => plan.remote.get(path)?.size ?? 0;
+			await this.runLanes(downloads, remoteSize, (action) =>
 				this.safely(ctx, action.path, () => this.doDownload(ctx, action))
 			);
 			await this.persist(state);
 
-			// 3. Subidas
+			// 3. Subidas: primero las carpetas de Drive y después los archivos
 			const uploads = only("upload");
-			for (const dir of new Set(uploads.map((a) => parentDir(a.path)))) {
-				await this.drive.ensureFolderPath(dir, rootId);
+			// Primero los pequeños: así las notas llegan enseguida y los adjuntos pesados, al final.
+			const sizeOf = (path: string) => plan.local.get(path)?.size ?? 0;
+			uploads.sort((a, b) => sizeOf(a.path) - sizeOf(b.path));
+			await this.prepareRemoteFolders(ctx, uploads.map((a) => a.path));
+			if (uploads.length > 0) {
+				const bytes = sum(uploads.map((a) => sizeOf(a.path)));
+				progress?.phase("Subiendo archivos", uploads.length, bytes);
 			}
-			await runPool(uploads, CONCURRENCY, (action) =>
+			await this.runLanes(uploads, sizeOf, (action) =>
 				this.safely(ctx, action.path, () => this.doUpload(ctx, action))
 			);
 			await this.persist(state);
 
 			// 4. Borrados (a la papelera, nunca definitivos)
-			for (const action of only("delete-local")) {
+			const localDeletes = only("delete-local");
+			const remoteDeletes = only("delete-remote");
+			const deleteCount = localDeletes.length + remoteDeletes.length;
+			if (deleteCount > 0) progress?.phase("Borrando (a la papelera)", deleteCount);
+			for (const action of localDeletes) {
 				await this.safely(ctx, action.path, () => this.doDeleteLocal(ctx, action));
 			}
-						for (const action of only("delete-remote")) {
+			for (const action of remoteDeletes) {
 				await this.safely(ctx, action.path, async () => {
 					// Seguridad: si el archivo SÍ existe en el disco, no lo borraste:
 					// simplemente Obsidian no lo detecta. No tocamos Drive.
@@ -250,16 +246,112 @@ export class SyncExecutor {
 		path: string,
 		work: () => Promise<void>
 	): Promise<void> {
+		// Si un archivo tarda más de 30 s, lo avisamos en la consola (ayuda a diagnosticar).
+		const slowTimer = window.setTimeout(() => {
+			console.warn(`GDrive Sync: sigue en curso tras 30 s: ${path}`);
+		}, 30000);
+
+		let ok = true;
 		try {
 			await work();
 		} catch (error) {
+			ok = false;
 			if (error instanceof AuthExpiredError) throw error;
 			console.error(`GDrive Sync: error con ${path}`, error);
 			const message = error instanceof Error ? error.message : String(error);
 			ctx.report.errors.push(`${path}: ${message}`);
 		} finally {
-			ctx.progress?.advance(path);
+			window.clearTimeout(slowTimer);
+			ctx.progress?.advance(path, ok);
+			await this.saveSometimes(ctx);
 		}
+	}
+
+	// Guarda el estado cada 25 archivos, para no perder el avance si algo se interrumpe.
+	private async saveSometimes(ctx: RunContext): Promise<void> {
+		ctx.completed++;
+		if (ctx.completed % 25 !== 0 || this.saving) return;
+
+		this.saving = true;
+		try {
+			await this.persist(ctx.state);
+		} catch (error) {
+			console.warn("GDrive Sync: no se pudo guardar el avance", error);
+		} finally {
+			this.saving = false;
+		}
+	}
+
+	// Crea en Drive todas las carpetas necesarias, nivel por nivel y con barra de progreso.
+	private async prepareRemoteFolders(ctx: RunContext, filePaths: string[]): Promise<void> {
+		const levels = foldersByDepth(filePaths);
+		const total = levels.reduce((sum, level) => sum + level.length, 0);
+		if (total === 0) return;
+
+		ctx.progress?.phase("Creando carpetas en Drive", total);
+		for (const level of levels) {
+			// En cada nivel, las carpetas "madre" ya existen (y están en la caché),
+			// así que se pueden crear varias a la vez sin duplicados.
+			await runPool(level, Math.min(FOLDER_PARALLEL, this.maxParallel()), async (dir) => {
+				ctx.progress?.begin(dir, { kind: "folder" });
+				try {
+					await this.drive.ensureFolderPath(dir, ctx.rootId);
+				} catch (error) {
+					if (error instanceof AuthExpiredError) throw error;
+					// Si falla, los archivos de esa carpeta darán su propio error más tarde.
+					console.error(`GDrive Sync: no se pudo crear la carpeta ${dir}`, error);
+				} finally {
+					ctx.progress?.advance(dir);
+				}
+			});
+		}
+	}
+
+	// Cuántas transferencias a la vez permite el ajuste (con tope en el móvil).
+	private maxParallel(): number {
+		const configured = Math.max(1, Math.min(8, Math.round(this.getParallel())));
+		return Platform.isMobile ? Math.min(configured, MOBILE_MAX_PARALLEL) : configured;
+	}
+
+	// Reparte el trabajo en dos "carriles":
+	// - Archivos pequeños: la velocidad la limita la latencia de cada petición, así que
+	//   conviene hacer varios a la vez. El número sube poco a poco mientras todo va bien y
+	//   baja a la mitad si Drive pide ir más despacio.
+	// - Archivos grandes: con un par a la vez ya se llena la conexión de subida.
+	private async runLanes<T extends { path: string }>(
+		items: T[],
+		sizeOf: (path: string) => number,
+		worker: (item: T) => Promise<void>
+	): Promise<void> {
+		const small = items.filter((item) => sizeOf(item.path) < TRACK_MIN_BYTES);
+		const large = items.filter((item) => sizeOf(item.path) >= TRACK_MIN_BYTES);
+		const maxParallel = this.maxParallel();
+
+		if (small.length > 0) {
+			const limiter = new AdaptiveLimit(Math.min(3, maxParallel), maxParallel);
+			this.drive.onThrottle = () => {
+				if (limiter.onThrottle()) {
+					console.warn(
+						`GDrive Sync: Drive pidió ir más despacio; transferencias simultáneas: ${limiter.current}`
+					);
+				}
+			};
+			try {
+				await runPool(
+					small,
+					maxParallel,
+					async (item) => {
+						await worker(item);
+						limiter.onSuccess();
+					},
+					() => limiter.current
+				);
+			} finally {
+				this.drive.onThrottle = null;
+			}
+		}
+
+		await runPool(large, Math.min(LARGE_FILE_PARALLEL, maxParallel), worker);
 	}
 
 	private async persist(state: SyncState): Promise<void> {
@@ -293,19 +385,32 @@ export class SyncExecutor {
 		// Importante: anotamos fecha y tamaño ANTES de leer. Si el archivo cambia
 		// mientras se sube, la próxima vez se detectará como modificado.
 		const { mtime, size } = file.stat;
+		ctx.progress?.begin(action.path, { kind: "file", size, direction: "up" });
+		// Solo los archivos grandes informan de su avance en vivo.
+		const onProgress =
+			size >= TRACK_MIN_BYTES
+				? (loaded: number) => ctx.progress?.report(action.path, loaded)
+				: undefined;
+
 		const data = await this.app.vault.readBinary(file);
 		const md5 = md5Hex(data);
 		const mime = mimeFor(action.path);
 
 		let result: DriveFile;
 		if (action.remoteId) {
-			result = await this.drive.updateFile(action.remoteId, data, mime);
+			result = await this.drive.updateFile(action.remoteId, data, mime, onProgress);
 		} else {
 			const parentId = await this.drive.ensureFolderPath(
 				parentDir(action.path),
 				ctx.rootId
 			);
-			result = await this.drive.uploadFile(baseName(action.path), parentId, data, mime);
+			result = await this.drive.uploadFile(
+				baseName(action.path),
+				parentId,
+				data,
+				mime,
+				onProgress
+			);
 		}
 
 		if (result.md5Checksum && result.md5Checksum !== md5) {
@@ -321,7 +426,13 @@ export class SyncExecutor {
 		action: ActionOf<"download">
 	): Promise<void> {
 		const expected = ctx.plan.remote.get(action.path)?.md5;
-		const data = await this.drive.downloadFile(action.remoteId);
+		const size = ctx.plan.remote.get(action.path)?.size ?? 0;
+		ctx.progress?.begin(action.path, { kind: "file", size, direction: "down" });
+		const onProgress =
+			size >= TRACK_MIN_BYTES
+				? (loaded: number) => ctx.progress?.report(action.path, loaded)
+				: undefined;
+		const data = await this.drive.downloadFile(action.remoteId, onProgress);
 		const md5 = md5Hex(data);
 		if (expected && md5 !== expected) {
 			throw new Error("La descarga no coincide con lo esperado; se reintentará");
@@ -342,7 +453,7 @@ export class SyncExecutor {
 			}
 			await this.app.vault.modifyBinary(existing, data);
 			file = existing;
-				} else if (existing) {
+		} else if (existing) {
 			throw new Error("Hay una carpeta con ese nombre");
 		} else {
 			// Si existe en el disco pero Obsidian no lo detecta, no lo pisamos.

@@ -13,6 +13,7 @@ export interface LocalEntry {
 
 export interface RemoteEntry extends RemoteInfo {
 	modifiedTime?: string;
+	size?: number; // bytes
 }
 
 export interface PlanResult {
@@ -167,6 +168,7 @@ export class SyncEngine {
 				id: file.id,
 				md5: file.md5Checksum,
 				modifiedTime: file.modifiedTime,
+				size: Number(file.size ?? 0),
 			};
 
 			const existing = files.get(path);
