@@ -193,6 +193,11 @@ export class DriveClient {
 		}
 	}
 
+		// Olvida las carpetas recordadas (algunas pueden haberse borrado en Drive).
+	clearFolderCache(): void {
+		this.folderCache.clear();
+	}
+
 	// ---------- Carpetas ----------
 
 	async findFolder(name: string, parentId = "root"): Promise<string | null> {

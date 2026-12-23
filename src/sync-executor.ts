@@ -2,6 +2,7 @@ import { App, Platform, TFile } from "obsidian";
 import { AuthExpiredError } from "./auth";
 import { AdaptiveLimit } from "./adaptive-limit";
 import type { DriveClient, DriveFile } from "./drive";
+import { FolderCleaner } from "./folder-cleaner";
 import { foldersByDepth } from "./folders";
 import { md5Hex } from "./hash";
 import type { SyncAction } from "./planner";
@@ -33,6 +34,7 @@ export interface SyncReport {
 	deletedLocal: number;
 	deletedRemote: number;
 	skipped: number;
+	foldersRemoved: number; // carpetas vacías eliminadas (aquí y en Drive)
 	errors: string[];
 }
 
@@ -100,6 +102,7 @@ function stamp(date: Date): string {
 export class SyncExecutor {
 	private running = false;
 	private saving = false;
+	private pruneChecked = false; // ¿ya se revisaron las carpetas vacías de Drive en esta sesión?
 
 	constructor(
 		private app: App,
@@ -132,6 +135,7 @@ export class SyncExecutor {
 		}
 
 		this.running = true;
+		this.drive.clearFolderCache(); // las carpetas recordadas podrían haberse borrado en Drive
 		const state = plan.state;
 		const report: SyncReport = {
 			uploaded: 0,
@@ -140,6 +144,7 @@ export class SyncExecutor {
 			deletedLocal: 0,
 			deletedRemote: 0,
 			skipped: 0,
+			foldersRemoved: 0,
 			errors: [],
 		};
 
@@ -215,6 +220,22 @@ export class SyncExecutor {
 					delete state.files[action.path];
 					report.deletedRemote++;
 				});
+			}
+
+			// 4b. Carpetas que quedaron vacías al borrar archivos (aquí y en Drive)
+			try {
+				const cleaner = new FolderCleaner(this.app, this.drive);
+				const deletedHere = localDeletes
+					.map((a) => a.path)
+					.filter((path) => !(path in state.files));
+				report.foldersRemoved += await cleaner.pruneLocal(deletedHere);
+				if (report.deletedRemote > 0 || !this.pruneChecked) {
+					report.foldersRemoved += await cleaner.pruneRemote(rootId, progress);
+					this.pruneChecked = true;
+				}
+			} catch (error) {
+				if (error instanceof AuthExpiredError) throw error;
+				console.error("GDrive Sync: no se pudieron limpiar las carpetas vacías", error);
 			}
 
 			// 5. Solo anotar en el estado

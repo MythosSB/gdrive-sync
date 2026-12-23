@@ -217,7 +217,8 @@ export class SyncRunner {
 			report.downloaded +
 			report.conflicts +
 			report.deletedLocal +
-			report.deletedRemote;
+			report.deletedRemote +
+			report.foldersRemoved;
 		const nothing = done === 0 && report.errors.length === 0 && report.skipped === 0;
 
 		// La automática no molesta si no hubo nada que hacer.
@@ -236,6 +237,7 @@ export class SyncRunner {
 					(report.skipped > 0 ? ` · omitidos ${report.skipped}` : "")
 			);
 		}
+		if (report.foldersRemoved > 0) lines.push(`Carpetas vacías eliminadas: ${report.foldersRemoved}`);
 		if (transferSummary) lines.push(transferSummary);
 		if (report.errors.length > 0) {
 			lines.push(`⚠ ${report.errors.length} con error (detalle en la consola):`);
